@@ -2,7 +2,7 @@
 
 Code and data for William Allin, "A Peg Under Pressure: Credibility and Curve Distortion under Japan's Yield Curve Control," senior thesis, December 2026.
 
-The four R Markdown files, run in order, produce every table and figure in the paper except Table 1, which was compiled by hand from BoJ statements, and Figure 1, which `expectations_figure.R` makes. Public data are included. The five Bloomberg files are not included because Bloomberg's license does not allow redistribution, and `01_cleaning.Rmd` stops until they are added to `Raw Data/`.
+The four R Markdown files, run in order, produce every table and figure in the paper except Table 1, which was compiled from BoJ statements using Claude Opus 5.5 (Anthropic, USA), and Figure 1, which `expectations_figure.R` makes. Public data are included. The five Bloomberg files are not included because Bloomberg's license does not allow redistribution, and `01_cleaning.Rmd` stops until they are added to `Raw Data/`.
 
 ## Contents
 
@@ -83,7 +83,7 @@ Pulled from a Bloomberg Terminal in November 2026. To run the code, save each as
 
 | Exhibit | File in `Outputs/` | Made by |
 |---|---|---|
-| Table 1 | | by hand, from BoJ statements |
+| Table 1 | | scraped with Claude Opus 5.5, from BoJ statements |
 | Table 2 | `desc_stats.tex` | 04 |
 | Table 3 | `adf_windows.tex` | 02 |
 | Table 4 | `monitor_main.tex` | 03 |
