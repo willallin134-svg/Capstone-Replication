@@ -93,7 +93,7 @@ Pulled from a Bloomberg Terminal in November 2026. To run the code, save each as
 | Table 8 | `monitor_robust.tex`; Panel A from `monitor_grid.tex` | 03 |
 | Table 9 | `lp_window_filter.tex` | 04 |
 | Table 10 | `lp_loo.tex` | 04 |
-| Table A1 | | compiled with Claude Opus 5.5 |
+| Table A1 | | By hand |
 | Table B1 | `lambda_holdout_bias.tex` | 02 |
 | Table C1 | `monitor_grid.tex` | 03 |
 | Table C2 | `monitor_size.tex` | 03 |
