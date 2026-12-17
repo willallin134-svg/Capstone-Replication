@@ -1,0 +1,46 @@
+survey_month,file,survey_period,DI_functioning_current_all_respondents,high_pct,not_very_high_pct,low_pct,respondents,verification
+2015-11,bond1511.pdf,,-13,10,67,23,,from bond1602.pdf previous-survey column only; eligible institutions only
+2016-02,bond1602.pdf,"Feb 8-16, 2016",-36,5,54,41,39,current column of bond1602.pdf matches previous-survey column of bond1605.pdf; eligible institutions only
+2016-05,bond1605.pdf,"May 11-18, 2016",-33,5,56,38,39,current column of bond1605.pdf matches previous-survey column of bond1608.pdf; eligible institutions only
+2016-08,bond1608.pdf,"Aug 8-17, 2016",-46,0,54,46,39,current column of bond1608.pdf matches previous-survey column of bond1611.pdf; matches earlier transcription; eligible institutions only
+2016-11,bond1611.pdf,"Nov 9-16, 2016",-38,5,53,43,40,current column of bond1611.pdf matches previous-survey column of bond1702.pdf; matches earlier transcription; eligible institutions only
+2017-02,bond1702.pdf,"Feb 8-15, 2017",-43,0,57,43,42,current column of bond1702.pdf matches previous-survey column of bond1705.pdf; matches earlier transcription; eligible institutions only
+2017-05,bond1705.pdf,"May 11-18, 2017",-45,0,55,45,44,current column of bond1705.pdf matches previous-survey column of bond1708.pdf; matches earlier transcription; eligible institutions only
+2017-08,bond1708.pdf,"Aug 8-17, 2017",-45,0,55,45,44,current column of bond1708.pdf matches previous-survey column of bond1711.pdf; matches earlier transcription; eligible institutions only
+2017-11,bond1711.pdf,"Nov 9-16, 2017",-50,0,50,50,46,current column of bond1711.pdf matches previous-survey column of bond1802.pdf; matches earlier transcription; eligible institutions only
+2018-02,bond1802.pdf,"Feb 5-13, 2018",-46,0,54,46,69,current column of bond1802.pdf matches previous-survey column of bond1805.pdf; matches earlier transcription; first survey including insurers and asset managers
+2018-05,bond1805.pdf,"May 9-16, 2018",-45,0,55,45,67,current column of bond1805.pdf matches previous-survey column of bond1808.pdf; matches earlier transcription
+2018-08,bond1808.pdf,"Aug 8-16, 2018",-39,0,61,39,67,current column of bond1808.pdf matches previous-survey column of bond1811.pdf; matches earlier transcription
+2018-11,bond1811.pdf,"Nov 5-9, 2018",-40,0,60,40,67,current column of bond1811.pdf matches previous-survey column of bond1902.pdf; matches earlier transcription
+2019-02,bond1902.pdf,"Feb 4-8, 2019",-38,1,60,39,67,current column of bond1902.pdf matches previous-survey column of bond1905.pdf; matches earlier transcription
+2019-05,bond1905.pdf,"May 13-17, 2019",-36,1,61,37,67,current column of bond1905.pdf matches previous-survey column of bond1908.pdf; matches earlier transcription
+2019-08,bond1908.pdf,"Aug 5-9, 2019",-38,1,60,39,67,current column of bond1908.pdf matches previous-survey column of bond1911.pdf; matches earlier transcription
+2019-11,bond1911.pdf,"Nov 5-11, 2019",-32,1,66,33,67,current column of bond1911.pdf matches previous-survey column of bond2002.pdf; matches earlier transcription
+2020-02,bond2002.pdf,"Feb 3-7, 2020",-27,1,70,28,67,current column of bond2002.pdf matches previous-survey column of bond2005.pdf; matches earlier transcription
+2020-05,bond2005.pdf,"May 7-15, 2020",-45,0,55,45,67,current column of bond2005.pdf matches previous-survey column of bond2008.pdf; matches earlier transcription
+2020-08,bond2008.pdf,"Aug 3-7, 2020",-27,4,64,31,70,current column of bond2008.pdf matches previous-survey column of bond2011.pdf; matches earlier transcription
+2020-11,bond2011.pdf,"Nov 5-11, 2020",-25,4,67,29,70,current column of bond2011.pdf matches previous-survey column of bond2102.pdf; matches earlier transcription
+2021-02,bond2102.pdf,"Feb 1-5, 2021",-24,4,68,28,69,current column of bond2102.pdf matches previous-survey column of bond2105.pdf; matches earlier transcription
+2021-05,bond2105.pdf,"May 6-12, 2021",-27,3,67,30,70,current column of bond2105.pdf matches previous-survey column of bond2108.pdf; matches earlier transcription
+2021-08,bond2108.pdf,"Aug 2-6, 2021",-27,3,67,30,69,current column of bond2108.pdf matches previous-survey column of bond2111.pdf; matches earlier transcription
+2021-11,bond2111.pdf,"Nov 1-8, 2021",-25,1,72,26,69,current column of bond2111.pdf matches previous-survey column of bond2202.pdf; matches earlier transcription
+2022-02,bond2202.pdf,"Feb 1-7, 2022",-21,4,71,25,69,current column of bond2202.pdf matches previous-survey column of bond2205.pdf; matches earlier transcription
+2022-05,bond2205.pdf,"May 2-11, 2022",-27,3,67,30,69,current column of bond2205.pdf matches previous-survey column of bond2208.pdf; matches earlier transcription
+2022-08,bond2208.pdf,"Aug 1-5, 2022",-40,1,58,41,69,current column of bond2208.pdf matches previous-survey column of bond2211.pdf; matches earlier transcription
+2022-11,bond2211.pdf,"Nov 1-8, 2022",-51,1,46,52,69,current column of bond2211.pdf matches previous-survey column of bond2302.pdf; matches earlier transcription
+2023-02,bond2302.pdf,"Feb 1-7, 2023",-64,0,36,64,70,current column of bond2302.pdf matches previous-survey column of bond2305.pdf; matches earlier transcription
+2023-05,bond2305.pdf,"May 1-10, 2023",-46,0,54,46,70,current column of bond2305.pdf matches previous-survey column of bond2308.pdf
+2023-08,bond2308.pdf,"Aug 1-7, 2023",-40,0,60,40,70,current column of bond2308.pdf matches previous-survey column of bond2311a.pdf
+2023-11,bond2311a.pdf,"Nov 1-10, 2023",-31,3,63,34,70,current column of bond2311a.pdf matches previous-survey column of bond2402.pdf
+2024-02,bond2402.pdf,"Feb 1-7, 2024",-29,1,69,30,71,current column of bond2402.pdf matches previous-survey column of bond2405.pdf
+2024-05,bond2405.pdf,"May 1-9, 2024",-24,7,62,31,71,current column of bond2405.pdf matches previous-survey column of bond2408.pdf
+2024-08,bond2408.pdf,"Aug 1-7, 2024",-23,3,71,26,72,current column of bond2408.pdf matches previous-survey column of bond2411.pdf
+2024-11,bond2411.pdf,"Nov 1-8, 2024",-20,3,74,23,74,current column of bond2411.pdf matches previous-survey column of bond2502.pdf
+2025-02,bond2502.pdf,"Feb 3-7, 2025",-13,4,79,17,75,current column of bond2502.pdf matches previous-survey column of bond2505.pdf
+2025-05,bond2505.pdf,"May 1-9, 2025",-44,1,53,45,75,current column of bond2505.pdf matches previous-survey column of bond2508.pdf
+2025-08,bond2508.pdf,"Aug 1-7, 2025",-34,1,64,35,75,current column of bond2508.pdf matches previous-survey column of bond2511.pdf
+2025-11,bond2511.pdf,"Nov 4-10, 2025",-24,4,68,28,76,current column of bond2511.pdf matches previous-survey column of bond2602.pdf
+2026-02,bond2602.pdf,"Feb 2-6, 2026",-26,3,68,29,76,current column of bond2602.pdf matches previous-survey column of bond2605.pdf
+2026-05,bond2605.pdf,"May 1-12, 2026",-16,5,74,21,77,current column of bond2605.pdf matches previous-survey column of bond2608.pdf; matches earlier transcription
+2026-08,bond2608.pdf,"Aug 3-7, 2026",-12,6,75,18,77,current column of bond2608.pdf matches previous-survey column of bond2611.pdf; matches earlier transcription
+2026-11,bond2611.pdf,"Nov 2-9, 2026",-8,6,79,14,77,from bond2611.pdf only (no later release yet)

@@ -1,0 +1,313 @@
+---
+title: "03 Sequential monitoring"
+author: "William Allin"
+output:
+  pdf_document:
+    highlight: tango
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+params:
+  root: "."   # project folder (contains Raw Data)
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, fig.width = 7, fig.height = 5)
+library(tidyverse)
+library(strucchange)
+library(sandwich)
+library(lmtest)
+library(patchwork)
+```
+
+## Paths and parameters
+
+```{r params}
+clean <- file.path(params$root, "Cleaned Data")
+out   <- file.path(params$root, "Outputs")
+dir.create(out, showWarnings = FALSE)
+
+hist_start <- as.Date("2021-03-19")
+hist_end   <- as.Date("2022-02-09")
+mon_end    <- as.Date("2022-12-19")
+plot_end   <- as.Date("2023-01-31")
+
+events <- tibble(
+  date  = as.Date(c("2022-02-14", "2022-03-28", "2022-04-28", "2022-06-13", "2022-12-20")),
+  label = c("Feb 14 fixed-rate op", "Mar 28 ops", "Apr 28 daily offers",
+            "Jun 13 pressure", "Dec 20 band widened"))
+
+theme_set(theme_minimal(base_size = 10))
+save_fig <- function(p, name, w = 6.5, h = 3.5) {
+  ggsave(file.path(out, paste0(name, ".pdf")), p, width = w, height = h)
+  p
+}
+save_tex <- function(df, name, ...) {
+  writeLines(knitr::kable(df, format = "latex", booktabs = TRUE, ...), file.path(out, paste0(name, ".tex")))
+  knitr::kable(df, ...)
+}
+```
+
+## Data
+
+```{r data}
+gaps   <- read_csv(file.path(clean, "gap_series.csv"), show_col_types = FALSE) |> filter(!is.na(gap_star))
+fwd    <- read_csv(file.path(clean, "ois_forwards.csv"), show_col_types = FALSE)
+lambda <- read_csv(file.path(clean, "lambda_choice.csv"), show_col_types = FALSE)
+panel  <- read_csv(file.path(clean, "daily_panel.csv"), show_col_types = FALSE)
+dust10 <- panel$d_ust10[match(fwd$date, panel$date)] * 100
+
+series <- list(
+  gap   = list(label = sprintf("Gap (lambda = %.2f)", lambda$star),
+               x = gaps$gap_star, dates = gaps$date, type = "ar1"),
+  f1y10 = list(label = "1y10y OIS forward", x = fwd$f1y10, dates = fwd$date, type = "mean"),
+  f1y1  = list(label = "1y1y OIS forward",  x = fwd$f1y1,  dates = fwd$date, type = "mean"))
+
+placebo_mats <- c(8, 9, 15, 20)
+robust <- c(
+  list(gap_alt = list(label = sprintf("Gap (lambda = %.2f, other loss)", lambda$alt),
+                      x = gaps$gap_alt, dates = gaps$date, type = "ar1"),
+       gap_dl  = list(label = sprintf("Gap (lambda = %.2f, Diebold-Li)", lambda$dl),
+                      x = gaps$gap_dl, dates = gaps$date, type = "ar1"),
+       f1y10_interp = list(label = "1y10y, 11y interpolated", x = fwd$f1y10_interp, dates = fwd$date, type = "mean"),
+       f1y10_resid  = list(label = "1y10y, net of US 10Y", x = fwd$f1y10, z = dust10, dates = fwd$date,
+                           type = "resid")),
+  set_names(map(placebo_mats, \(m) list(label = sprintf("%dY placebo gap", m),
+                                         x = gaps[[sprintf("placebo_%dy", m)]], dates = gaps$date, type = "ar1")),
+            paste0("placebo_", placebo_mats)))
+```
+
+## Specification checks
+
+```{r spec}
+spec_check <- function(s) {
+  keep  <- between(s$dates, hist_start, hist_end)
+  x     <- s$x[keep]
+  dx    <- diff(x)
+  if (s$type == "resid") dx <- resid(lm(dx ~ s$z[keep][-1], na.action = na.exclude))
+  lag_x <- x[-length(x)]
+  ar_lev <- coef(summary(lm(x[-1] ~ lag_x)))
+  df_reg <- coef(summary(lm(dx ~ lag_x)))
+  ar_dif <- coef(summary(lm(dx[-1] ~ dx[-length(dx)])))
+  lev <- if (s$type == "resid") c(NA, NA) else c(ar_lev[2, 1], df_reg[2, 3])
+  c(rho_levels = lev[1], DF_t = lev[2], ar_in_diffs = ar_dif[2, 1], ar_in_diffs_t = ar_dif[2, 3])
+}
+spec_tab <- round(t(sapply(c(series, robust), spec_check)), 3)
+rownames(spec_tab) <- map_chr(c(series, robust), "label")
+save_tex(spec_tab, "spec_check")
+```
+
+## Monitoring function
+
+```{r monitor-fn}
+run_monitor <- function(s, start = hist_start, train_end = hist_end, stop = mon_end) {
+  keep  <- s$dates >= start & s$dates <= stop
+  x     <- s$x[keep]
+  dates <- s$dates[keep]
+  if (s$type == "ar1") {
+    d  <- data.frame(date = dates[-1], y = x[-1], ylag = x[-length(x)])
+    fm <- y ~ ylag
+  } else if (s$type == "resid") {
+    d  <- data.frame(date = dates[-1], y = diff(x) * 100, z = s$z[keep][-1])
+    fm <- y ~ z
+  } else {
+    d  <- data.frame(date = dates[-1], y = diff(x) * 100)
+    fm <- y ~ 1
+  }
+  hist <- d[d$date <= train_end, ]
+  me   <- monitor(mefp(fm, data = hist, type = "OLS-CUSUM", alpha = 0.05), data = d, verbose = FALSE)
+  k    <- (me$histsize + 1):nrow(d)
+  path <- tibble(date = d$date[k], process = as.numeric(me$process), bound = me$border(k))
+  r    <- abs(path$process) / path$bound
+  i    <- which.max(r)
+  list(summary = tibble(train_start = start, train_end = train_end, n_train = nrow(hist),
+                        alarm      = if (is.na(me$breakpoint)) as.Date(NA) else d$date[me$breakpoint],
+                        peak_ratio = round(r[i], 3),
+                        peak_date  = path$date[i],
+                        train_p    = round(sctest(efp(fm, data = hist, type = "OLS-CUSUM"))$p.value, 3)),
+       path = path)
+}
+```
+
+## Main results
+
+```{r main}
+mon  <- map(series, run_monitor)
+main <- map_dfr(mon, "summary") |> mutate(series = map_chr(series, "label"), .before = 1)
+gap_alarm <- main$alarm[1]
+save_tex(main, "monitor_main")
+```
+
+## Monitoring figures
+
+```{r fig-monitor}
+event_layers <- function(alarm = NA) list(
+  geom_vline(xintercept = hist_end, colour = "grey60"),
+  geom_vline(xintercept = events$date, linetype = "dotted", colour = "red"),
+  if (!is.na(alarm)) geom_vline(xintercept = alarm, linewidth = 0.8, colour = "blue"))
+
+plot_monitor <- function(key) {
+  s <- series[[key]]; m <- mon[[key]]
+  lev <- tibble(date = s$dates, value = s$x) |> filter(between(date, hist_start, plot_end))
+  if (s$type == "ar1") {
+    lev <- mutate(lev, value = value * 100)
+    ref <- mean(lev$value[lev$date <= hist_end])
+    ylab <- "Gap (bp): fitted minus actual 10Y"
+  } else {
+    ref <- NULL
+    ylab <- "Forward rate (%)"
+  }
+  alarm <- m$summary$alarm
+  top <- ggplot(lev, aes(date, value)) + geom_line() +
+    (if (!is.null(ref)) geom_hline(yintercept = ref, linetype = "dashed", colour = "grey40")) + event_layers(alarm) +
+    annotate("text", x = events$date, y = Inf, label = events$label, angle = 90, hjust = 1.05, vjust = -0.4,
+             size = 2.2, colour = "red") +
+    labs(x = NULL, y = ylab, title = s$label)
+  bottom <- ggplot(m$path, aes(date)) + geom_line(aes(y = process)) +
+    geom_line(aes(y = bound), linetype = "dashed", colour = "grey30") +
+    geom_line(aes(y = -bound), linetype = "dashed", colour = "grey30") +
+    geom_hline(yintercept = 0, colour = "grey70") + event_layers(alarm) +
+    coord_cartesian(xlim = range(lev$date)) +
+    labs(x = NULL, y = "OLS-CUSUM process", title = "Monitoring path against the 5% boundary")
+  save_fig(top / bottom, paste0("monitor_", key), h = 5.5)
+}
+
+walk(names(series), \(k) print(plot_monitor(k)))
+```
+
+```{r fig-lambda-compare}
+in_hist <- between(gaps$date, hist_start, hist_end)
+p <- gaps |>
+  transmute(date, star = gap_star, dl = gap_dl) |>
+  mutate(across(-date, ~ (.x - mean(.x[in_hist])) * 100)) |>
+  filter(between(date, hist_start, plot_end)) |>
+  pivot_longer(-date) |>
+  mutate(name = factor(name, c("star", "dl"),
+                       c(sprintf("lambda == %.2f", lambda$star),
+                         sprintf("lambda == %.2f ~~ '(Diebold-Li)'", lambda$dl)))) |>
+  ggplot(aes(date, value, colour = name)) + geom_line() +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "grey40") + event_layers(gap_alarm) +
+  scale_colour_manual(values = c("black", "darkgreen"), labels = function(x) parse(text = x)) +
+  labs(x = NULL, y = "Gap minus its training mean (bp)", colour = NULL) +
+  theme(legend.position = c(0.02, 0.98), legend.justification = c(0, 1))
+save_fig(p, "gap_lambda_compare")
+```
+
+## Training-window robustness
+
+```{r grid}
+starts <- as.Date(c("2021-03-19", "2021-06-01", "2021-09-01"))
+ends   <- as.Date(c("2021-12-30", "2022-01-31", "2022-02-09"))
+
+grid <- expand_grid(key = names(series), s = starts, e = ends) |>
+  mutate(res = pmap(list(key, s, e), \(k, s, e) run_monitor(series[[k]], s, e)$summary)) |>
+  select(key, res) |>
+  unnest(res) |>
+  mutate(series = map_chr(series[key], "label"))
+
+grid_tab <- grid |>
+  mutate(cell = if_else(is.na(alarm),
+                        sprintf("none (%.2f, %s)", peak_ratio, format(peak_date, "%d %b")),
+                        sprintf("%s (%.2f)", format(alarm, "%d %b"), peak_ratio)),
+         window = paste(format(train_start, "%d %b %Y"), "to", format(train_end, "%d %b %Y"))) |>
+  select(window, series, cell) |>
+  pivot_wider(names_from = series, values_from = cell)
+save_tex(grid_tab, "monitor_grid", col.names = c("Training window", map_chr(series, "label")))
+```
+
+## Robustness series: 11y construction, US-yield residual, placebo maturities
+
+```{r robust}
+alarm_cell <- function(alarm, peak_ratio, peak_date)
+  if_else(is.na(alarm), sprintf("none (%.2f, %s)", peak_ratio, format(peak_date, "%d %b")),
+          sprintf("%s (%.2f)", format(alarm, "%d %b"), peak_ratio))
+
+rob <- expand_grid(key = names(robust), e = ends) |>
+  mutate(res = map2(key, e, \(k, e) run_monitor(robust[[k]], hist_start, e)$summary)) |>
+  select(key, res) |>
+  unnest(res) |>
+  mutate(series = map_chr(robust[key], "label"), cell = alarm_cell(alarm, peak_ratio, peak_date),
+         train_end = paste("Training ends", format(train_end, "%d %b %Y")))
+rob_tab <- rob |>
+  select(series, train_end, cell) |>
+  pivot_wider(names_from = train_end, values_from = cell)
+save_tex(rob_tab, "monitor_robust")
+
+us_beta <- with(filter(tibble(date = fwd$date[-1], dy = diff(fwd$f1y10) * 100, z = dust10[-1]),
+                       between(date, hist_start, hist_end)),
+                coeftest(lm(dy ~ z), vcov. = NeweyWest(lm(dy ~ z))))
+us_beta
+```
+
+## False-alarm check: rolling calm-period windows
+
+```{r size}
+size_starts <- seq(as.Date("2016-10-03"), as.Date("2019-04-01"), by = "quarter")
+
+size <- expand_grid(key = c("gap", "f1y10"), s = size_starts) |>
+  mutate(res = map2(key, s, \(k, s) run_monitor(series[[k]], s, s + 365, s + 665)$summary)) |>
+  select(key, res) |>
+  unnest(res) |>
+  mutate(cell = alarm_cell(alarm, peak_ratio, peak_date),
+         window = paste(format(train_start, "%b %Y"), "to", format(train_end + 300, "%b %Y")))
+
+size_tab <- size |>
+  select(window, key, cell) |>
+  pivot_wider(names_from = key, values_from = cell)
+alarm_share <- size |> summarise(share_alarmed = mean(!is.na(alarm)), windows = n(), .by = key)
+alarm_share
+save_tex(size_tab, "monitor_size", col.names = c("Training start to monitoring end", "Gap", "1y10y OIS forward"))
+```
+
+## Pre-window drift
+
+```{r pre-move}
+pre_move <- function(y, d, z = NULL) {
+  late <- d >= as.Date("2022-01-01")
+  fit  <- if (is.null(z)) lm(y ~ late) else lm(y ~ late + z)
+  ct   <- coeftest(fit, vcov. = NeweyWest(fit))
+  c(mean_2021 = ct[1, 1], shift_2022 = ct[2, 1], nw_t = ct[2, 3], days_2022 = sum(late))
+}
+train_diff <- function(s) {
+  keep <- s$dates >= hist_start
+  d <- s$dates[keep][-1]
+  tibble(date = d, dy = diff(s$x[keep]) * 100, z = if (is.null(s$z)) NA else s$z[keep][-1]) |>
+    filter(date <= hist_end)
+}
+g_tr <- filter(gaps, between(date, hist_start, hist_end))
+f10  <- train_diff(series$f1y10)
+f10i <- train_diff(robust$f1y10_interp)
+f10r <- train_diff(robust$f1y10_resid)
+f1   <- train_diff(series$f1y1)
+
+pre_tab <- round(rbind("Gap, level (bp)"          = pre_move(g_tr$gap_star * 100, g_tr$date),
+                       "1y10y, daily change (bp)" = pre_move(f10$dy, f10$date),
+                       "1y10y, 11y interpolated"  = pre_move(f10i$dy, f10i$date),
+                       "1y10y, net of US 10Y"     = pre_move(f10r$dy, f10r$date, f10r$z),
+                       "1y1y, daily change (bp)"  = pre_move(f1$dy, f1$date)), 3)
+save_tex(pre_tab, "pre_move")
+```
+
+```{r fig-prewindow}
+win <- as.Date(c("2021-12-01", "2022-04-28"))
+ev  <- filter(events, date <= win[2])
+m_g <- mean(g_tr$gap_star * 100); s_g <- sd(g_tr$gap_star * 100)
+
+top <- gaps |> filter(between(date, win[1], win[2])) |>
+  ggplot(aes(date, gap_star * 100 - m_g)) + geom_line() +
+  geom_hline(yintercept = c(-2, 2) * s_g, linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = hist_end, colour = "grey60") +
+  geom_vline(xintercept = ev$date, linetype = "dotted", colour = "red") +
+  geom_vline(xintercept = gap_alarm, linewidth = 0.8, colour = "blue") +
+  labs(x = NULL, y = "Gap minus training mean (bp)", title = "Defense: 10Y gap")
+bottom <- fwd |> filter(between(date, win[1], win[2])) |>
+  pivot_longer(c(f1y10, f1y1)) |>
+  mutate(name = recode(name, f1y10 = "1y10y", f1y1 = "1y1y")) |>
+  ggplot(aes(date, value, colour = name)) + geom_line() +
+  geom_vline(xintercept = hist_end, colour = "grey60") +
+  geom_vline(xintercept = ev$date, linetype = "dotted", colour = "red") +
+  scale_colour_manual(values = c("1y10y" = "black", "1y1y" = "darkgreen")) +
+  labs(x = NULL, y = "Forward rate (%)", colour = NULL, title = "Expectations: OIS forwards") +
+  theme(legend.position = c(0.02, 0.98), legend.justification = c(0, 1))
+save_fig(top / bottom, "prewindow", h = 5.5)
+```

@@ -1,0 +1,328 @@
+---
+title: "02 Data construction"
+author: "William Allin"
+output:
+  pdf_document:
+    highlight: tango
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+params:
+  root: "."   # project folder (contains Raw Data)
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, fig.width = 7, fig.height = 4)
+library(tidyverse)
+library(sandwich)
+library(lmtest)
+library(strucchange)
+library(urca)
+```
+
+## Paths and parameters
+
+```{r params}
+clean <- file.path(params$root, "Cleaned Data")
+out   <- file.path(params$root, "Outputs")
+dir.create(out, showWarnings = FALSE)
+
+mats           <- c(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30, 40)
+fit_mats       <- setdiff(mats, 10)
+targets        <- c(8, 9, 15, 20)
+lambda_grid    <- round(seq(0.05, 2, by = 0.01), 2)
+lambda_dl      <- 0.73
+lambda_loss    <- "raw"
+hist_start     <- as.Date("2021-03-19")
+hist_end       <- as.Date("2022-02-09")
+plot_end       <- as.Date("2023-01-31")
+
+col <- function(m) paste0("y", m)
+theme_set(theme_minimal(base_size = 10))
+save_fig <- function(p, name, w = 6.5, h = 3.5) {
+  ggsave(file.path(out, paste0(name, ".pdf")), p, width = w, height = h)
+  p
+}
+save_tex <- function(df, name, ...) {
+  writeLines(knitr::kable(df, format = "latex", booktabs = TRUE, ...), file.path(out, paste0(name, ".tex")))
+  knitr::kable(df, ...)
+}
+```
+
+## Data
+
+```{r data}
+jgb  <- read_csv(file.path(clean, "jgb_yields.csv"), show_col_types = FALSE)
+hist <- filter(jgb, between(date, hist_start, hist_end))
+Y    <- as.matrix(hist[col(fit_mats)])
+y10  <- hist$y10
+stopifnot(!anyNA(Y), !anyNA(y10))
+c(training_days = nrow(Y))
+```
+
+## Nelson-Siegel weights
+
+```{r ns}
+ns_loadings <- function(m, lambda) {
+  z  <- lambda * m
+  a1 <- (1 - exp(-z)) / z
+  cbind(level = 1, slope = a1, curvature = a1 - exp(-z))
+}
+
+ns_weights <- function(target, from, lambda) {
+  X <- ns_loadings(from, lambda)
+  drop(ns_loadings(target, lambda) %*% solve(crossprod(X), t(X)))
+}
+```
+
+## Hold-out choice of lambda
+
+```{r holdout}
+holdout_errors <- function(lambda) sapply(targets, function(j) {
+  from <- setdiff(fit_mats, j)
+  drop(Y[, col(from)] %*% ns_weights(j, from, lambda)) - Y[, col(j)]
+})
+
+loss_errors <- function(l, type) {
+  e <- holdout_errors(l)
+  if (type == "demeaned") scale(e, scale = FALSE) else e
+}
+E_dm        <- lapply(lambda_grid, loss_errors, type = lambda_loss)
+daily_loss  <- sapply(E_dm, function(e) rowMeans(e^2))
+target_rmse <- sapply(E_dm, function(e) sqrt(colMeans(e^2)) * 100)
+rownames(target_rmse) <- targets
+
+i_star      <- which.min(colMeans(daily_loss))
+lambda_star <- lambda_grid[i_star]
+```
+
+## Lambda set (Diebold-Mariano, Newey-West)
+
+```{r dm}
+dm_t <- function(d) {
+  fit <- lm(d ~ 1)
+  coeftest(fit, vcov. = NeweyWest(fit))[1, "t value"]
+}
+t_stat <- sapply(seq_along(lambda_grid), function(i)
+  if (i == i_star) 0 else dm_t(daily_loss[, i] - daily_loss[, i_star]))
+lambda_set <- range(lambda_grid[abs(t_stat) < 1.96])
+
+alt_loss   <- setdiff(c("raw", "demeaned"), lambda_loss)
+alt_mse    <- sapply(lambda_grid, function(l) mean(loss_errors(l, alt_loss)^2))
+lambda_alt <- lambda_grid[which.min(alt_mse)]
+c(lambda_star = lambda_star, set_lo = lambda_set[1], set_hi = lambda_set[2], lambda_alt = lambda_alt)
+
+holdout_bias <- rbind(round(colMeans(holdout_errors(lambda_star)) * 100, 2),
+                      round(colMeans(holdout_errors(lambda_alt)) * 100, 2))
+dimnames(holdout_bias) <- list(sprintf("lambda = %.2f (%s loss)", c(lambda_star, lambda_alt), c(lambda_loss, alt_loss)),
+                               paste0(targets, "Y"))
+save_tex(holdout_bias, "lambda_holdout_bias")
+setNames(lambda_grid[apply(target_rmse, 1, which.min)], paste0(targets, "Y"))
+```
+
+```{r fig-holdout}
+p <- tibble(lambda = lambda_grid, rmse = sqrt(colMeans(daily_loss)) * 100) |>
+  ggplot(aes(lambda, rmse)) + geom_line() +
+  geom_vline(xintercept = lambda_star, linetype = "dashed") +
+  geom_vline(xintercept = lambda_set, linetype = "dotted") +
+  labs(x = expression(lambda ~ "(per year)"), y = "Held-out RMSE (bp)")
+save_fig(p, "lambda_holdout_rmse")
+
+p <- as_tibble(t(target_rmse)) |>
+  mutate(lambda = lambda_grid) |>
+  pivot_longer(-lambda, names_to = "target", values_to = "rmse") |>
+  mutate(target = factor(paste0(target, "Y"), paste0(targets, "Y"))) |>
+  ggplot(aes(lambda, rmse, colour = target)) + geom_line() +
+  labs(x = expression(lambda ~ "(per year)"), y = "Held-out RMSE (bp)", colour = NULL)
+save_fig(p, "lambda_target_rmse")
+```
+
+## Daily lambda stability
+
+```{r daily-lambda}
+sse <- sapply(lambda_grid, function(l) {
+  X <- ns_loadings(fit_mats, l)
+  rowSums((Y - Y %*% (X %*% solve(crossprod(X), t(X))))^2)
+})
+i_daily    <- apply(sse, 1, which.min)
+lambda_hat <- lambda_grid[i_daily]
+
+c(share_in_set = mean(lambda_hat >= lambda_set[1] & lambda_hat <= lambda_set[2]),
+  at_grid_edge = sum(lambda_hat %in% range(lambda_grid)))
+
+p <- tibble(date = hist$date, lambda_hat) |>
+  ggplot(aes(date, lambda_hat)) + geom_line() +
+  geom_hline(yintercept = lambda_star, linetype = "dashed") +
+  geom_hline(yintercept = lambda_set, linetype = "dotted") +
+  labs(x = NULL, y = expression("Daily" ~ hat(lambda)))
+save_fig(p, "lambda_daily")
+```
+
+## Fixed vs daily lambda gap
+
+```{r fixed-vs-daily}
+W_grid  <- t(sapply(lambda_grid, ns_weights, target = 10, from = fit_mats))
+g_star  <- drop(Y %*% W_grid[i_star, ]) - y10
+g_daily <- rowSums(Y * W_grid[i_daily, ]) - y10
+c(sd_ratio = sd(g_star - g_daily) / sd(g_star))
+
+ar1_check <- function(g) {
+  df  <- data.frame(g = g[-1], g_lag = g[-length(g)])
+  fit <- lm(g ~ g_lag, data = df)
+  st  <- sctest(efp(g ~ g_lag, data = df, type = "OLS-CUSUM"))
+  lb  <- Box.test(residuals(fit), lag = 10, type = "Ljung-Box", fitdf = 1)
+  c(rho = unname(coef(fit)["g_lag"]), sigma_bp = sigma(fit) * 100,
+    cusum_stat = unname(st$statistic), cusum_p = unname(st$p.value), ljungbox_p = unname(lb$p.value))
+}
+fixed_vs_daily <- round(rbind(fixed_lambda = ar1_check(g_star), daily_lambda = ar1_check(g_daily)), 3)
+save_tex(fixed_vs_daily, "gap_fixed_vs_daily")
+```
+
+## Gap series
+
+```{r gaps}
+lambdas <- c(star = lambda_star, lo = lambda_set[1], hi = lambda_set[2], dl = lambda_dl, alt = lambda_alt)
+Y_all   <- as.matrix(jgb[col(fit_mats)])
+
+gaps <- as_tibble(sapply(lambdas, function(l) drop(Y_all %*% ns_weights(10, fit_mats, l)) - jgb$y10)) |>
+  rename_with(~ paste0("gap_", .x)) |>
+  mutate(date = jgb$date, .before = 1)
+
+placebo <- as_tibble(sapply(setNames(targets, paste0("placebo_", targets, "y")), function(j) {
+  from <- setdiff(fit_mats, j)
+  drop(Y_all[, col(from)] %*% ns_weights(j, from, lambda_star)) - Y_all[, col(j)]
+}))
+gaps <- bind_cols(gaps, placebo) |>
+  mutate(fit10_star = drop(Y_all %*% ns_weights(10, fit_mats, lambda_star)), y10 = jgb$y10)
+stopifnot(isTRUE(all.equal(gaps$fit10_star - gaps$y10, gaps$gap_star)))
+
+stopifnot(isTRUE(all.equal(gaps$gap_star[between(gaps$date, hist_start, hist_end)], g_star)))
+summary(select(gaps, starts_with("gap_")))
+```
+
+```{r fig-placebo}
+in_hist <- between(gaps$date, hist_start, hist_end)
+p <- gaps |>
+  mutate(across(-date, ~ (.x - mean(.x[in_hist])) * 100)) |>
+  filter(between(date, hist_start, plot_end)) |>
+  select(date, `10Y gap` = gap_star, starts_with("placebo_")) |>
+  rename_with(~ paste0(str_extract(.x, "\\d+"), "Y placebo"), starts_with("placebo_")) |>
+  pivot_longer(-date) |>
+  mutate(is_gap = name == "10Y gap", name = factor(name, c("10Y gap", paste0(targets, "Y placebo")))) |>
+  ggplot(aes(date, value, colour = name, linewidth = is_gap)) + geom_line() +
+  scale_colour_manual(values = c("10Y gap" = "black", "8Y placebo" = "#d62728", "9Y placebo" = "#2ca02c",
+                                 "15Y placebo" = "#1f77b4", "20Y placebo" = "#17becf")) +
+  scale_linewidth_manual(values = c(0.4, 0.8), guide = "none") +
+  labs(x = NULL, y = "bp from training mean", colour = NULL) +
+  theme(legend.position = c(0.02, 0.98), legend.justification = c(0, 1))
+save_fig(p, "gap_placebo")
+```
+
+## Weights on the fitted 10Y
+
+```{r weights}
+W2 <- sapply(c(lambda_star, lambda_dl), ns_weights, target = 10, from = fit_mats)
+stopifnot(all(abs(colSums(W2) - 1) < 1e-10))
+
+share <- function(w, lo, hi) sum(w[fit_mats >= lo & fit_mats <= hi])
+lams   <- c(lambda_star, lambda_dl)
+labs_w <- sprintf("lambda == %.2f ~~ '(%s7-9Y: %.2f; 25-40Y: %.2f)'", lams, c("", "Diebold-Li; "),
+                  apply(W2, 2, share, 7, 9), apply(W2, 2, share, 25, 40))
+
+p <- tibble(maturity = rep(c(fit_mats, 10), 2), weight = c(W2[, 1], 0, W2[, 2], 0),
+            lambda = rep(labs_w, each = length(mats))) |>
+  mutate(maturity = factor(paste0(maturity, "Y"), paste0(mats, "Y"))) |>
+  ggplot(aes(maturity, weight, fill = lambda)) +
+  geom_col(position = position_dodge(0.8), width = 0.75) +
+  geom_hline(yintercept = 0, colour = "#52514e") +
+  annotate("text", x = "10Y", y = 0, label = "held\nout", vjust = -0.3, size = 2.5, colour = "#52514e") +
+  scale_fill_manual(values = c("#2a78d6", "#eb6834"), labels = function(x) parse(text = x)) +
+  scale_y_continuous(expand = expansion(mult = c(0.05, 0.35))) +
+  labs(x = NULL, y = "Weight in fitted 10Y yield", fill = NULL) +
+  theme(legend.position = c(0.02, 0.98), legend.justification = c(0, 1), legend.text.align = 0)
+save_fig(p, "gap_weights")
+
+weights_tab <- round(W2, 3)
+dimnames(weights_tab) <- list(paste0(fit_mats, "Y"), sprintf("$\\lambda = %.2f$", lams))
+save_tex(weights_tab, "gap_weights", escape = FALSE)
+```
+
+## OIS forwards
+
+```{r ois}
+ois <- read_csv(file.path(clean, "tona_ois.csv"), show_col_types = FALSE)
+stopifnot(paste0("ois", 1:12) %in% names(ois))
+
+ois_used <- filter(ois, if_all(paste0("ois", 1:12), ~ !is.na(.x)))
+c(rows = nrow(ois), dropped_missing_quotes = nrow(ois) - nrow(ois_used))
+
+discount <- function(tenors) {
+  p <- as.matrix(ois_used[paste0("ois", tenors)]) / 100
+  S <- t(apply(p, 1, function(r) approx(tenors, r, xout = 1:11)$y))
+  D <- matrix(0, nrow(S), 11)
+  for (n in 1:11) D[, n] <- (1 - S[, n] * rowSums(D[, seq_len(n - 1), drop = FALSE])) / (1 + S[, n])
+  D
+}
+D  <- discount(1:11)
+Di <- discount(c(1:10, 12))
+
+fwd <- tibble(date         = ois_used$date,
+              f1y1         = 100 * (D[, 1] / D[, 2] - 1),
+              f1y10        = 100 * ((D[, 1] / D[, 11])^(1 / 10) - 1),
+              f1y10_interp = 100 * ((Di[, 1] / Di[, 11])^(1 / 10) - 1))
+
+fwd |>
+  filter(between(date, hist_start, hist_end)) |>
+  summarise(across(-date, list(mean = mean, sd = sd)),
+            cor_d_f1y10 = cor(diff(f1y10), diff(f1y10_interp)))
+```
+
+## Write constructed series
+
+```{r write}
+write_csv(gaps, file.path(clean, "gap_series.csv"))
+write_csv(fwd,  file.path(clean, "ois_forwards.csv"))
+write_csv(as_tibble(as.list(lambdas)), file.path(clean, "lambda_choice.csv"))
+```
+
+
+
+```{r adf}
+adf_windows <- tibble(
+  window = c("Training", "Before 2022", "2022 to exit", "After exit", "Sep 2016 to Sep 2026"),
+  start  = as.Date(c("2021-03-19", "2016-09-21", "2022-01-01", "2024-03-20", "2016-09-21")),
+  end    = as.Date(c("2022-02-09", "2021-12-31", "2024-03-19", "2026-09-30", "2026-09-30")))
+
+adf_series <- list(
+  "Gap (main lambda)"       = select(gaps, date, x = gap_star),
+  "Gap (other loss)"        = select(gaps, date, x = gap_alt),
+  "8Y placebo gap"          = select(gaps, date, x = placebo_8y),
+  "9Y placebo gap"          = select(gaps, date, x = placebo_9y),
+  "15Y placebo gap"         = select(gaps, date, x = placebo_15y),
+  "20Y placebo gap"         = select(gaps, date, x = placebo_20y),
+  "1y10y OIS forward"       = select(fwd, date, x = f1y10),
+  "1y10y, 11y interpolated" = select(fwd, date, x = f1y10_interp),
+  "1y1y OIS forward"        = select(fwd, date, x = f1y1),
+  "Δ 1y10y" = transmute(fwd, date, x = c(NA, diff(f1y10)) * 100) |> filter(!is.na(x)),
+"Δ 1y1y"  = transmute(fwd, date, x = c(NA, diff(f1y1)) * 100)  |> filter(!is.na(x)))
+
+adf_cell <- function(s, start, end) {
+  x <- s$x[between(s$date, start, end)]
+  t <- ur.df(x, type = "drift", lags = 10, selectlags = "AIC")
+  c(stat = t@teststat[1], cv5 = t@cval[1, "5pct"], n = length(x))
+}
+
+adf <- expand_grid(series = names(adf_series), w = seq_len(nrow(adf_windows))) |>
+  mutate(res = map2(series, w, \(s, i) adf_cell(adf_series[[s]], adf_windows$start[i], adf_windows$end[i])),
+         window = adf_windows$window[w]) |>
+  unnest_wider(res)
+
+adf_tab <- adf |>
+  transmute(series, window = factor(window, adf_windows$window),
+            cell = sprintf("%.2f%s", stat, if_else(stat < cv5, "*", ""))) |>
+  pivot_wider(names_from = window, values_from = cell)
+save_tex(adf_tab, "adf_windows")
+
+distinct(adf, window, cv5, n)   
+```
+

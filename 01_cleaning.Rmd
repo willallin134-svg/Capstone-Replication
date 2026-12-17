@@ -1,0 +1,451 @@
+---
+title: "01 Cleaning"
+author: "William Allin"
+output:
+  pdf_document:
+    highlight: tango
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+params:
+  root: "."   # project folder (contains Raw Data)
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, fig.width = 7, fig.height = 4)
+library(tidyverse)
+library(readxl)
+```
+
+## Paths and files
+
+```{r paths}
+raw   <- file.path(params$root, "Raw Data")
+clean <- file.path(params$root, "Cleaned Data")
+dir.create(clean, showWarnings = FALSE)
+
+files <- c(
+  jgb       = "jgbcme_all.csv",
+  ois       = "tona_ois.csv",
+  ust10     = "DGS10.csv",
+  move      = "MOVE.csv",
+  usdjpy    = "usdjpy_boj_1700.csv",
+  fx        = "mof_fx_interventions.csv",
+  usmpd     = "USMPD.xlsx",
+  bs        = "bauer_swanson_mps.xlsx",
+  cpi       = "CPI_surprise.csv",
+  cpi_core  = "CoreCPI_surprise.csv",
+  nfp       = "NFP_Surprise.csv",
+  auctions  = "mof_jgb_auctions.xls",
+  mpm       = "boj_mpm_calendar.csv",
+  events    = "boj_events.csv",
+  ops       = "boj_offmeeting_ops_2022.csv",
+  bms       = "boj_bond_market_survey_DI.csv"
+)
+path <- function(k) file.path(raw, files[[k]])
+absent <- files[!file.exists(file.path(raw, files))]
+if (length(absent)) stop("Missing from Raw Data (see README): ", paste(absent, collapse = ", "))
+
+sample_start <- as.Date("2016-01-01")
+sample_end   <- as.Date("2026-09-30")
+na_tokens    <- c("", "NA", "-", "#N/A", "#N/A N/A")
+```
+
+## Helpers
+
+```{r helpers}
+to_date <- function(x) {
+  if (inherits(x, "Date")) return(x)
+  if (inherits(x, "POSIXt")) return(as.Date(x))
+  as.Date(parse_date_time(x, c("Ymd", "mdY")))
+}
+
+check <- function(df, date_col = "date") {
+  d <- df[[date_col]]
+  tibble(rows = nrow(df), first = min(d), last = max(d),
+         dup_dates = sum(duplicated(d)), unsorted = is.unsorted(d),
+         na_cells = sum(is.na(select(df, -all_of(date_col)))),
+         off_tokyo = sum(!d[d <= max(tokyo_days)] %in% tokyo_days))
+}
+
+save_clean <- function(df, name) write_csv(df, file.path(clean, paste0(name, ".csv")))
+```
+
+## JGB yields (MoF) and Tokyo calendar
+
+```{r jgb}
+mats <- c(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30, 40)
+
+jgb <- read_csv(path("jgb"), skip = 1, na = na_tokens, col_types = cols(Date = "c", .default = "d")) |>
+  select(-starts_with("...")) |>
+  rename(date = Date) |>
+  rename_with(~ paste0("y", str_remove(.x, "Y$")), -date) |>
+  mutate(date = to_date(date)) |>
+  filter(between(date, sample_start, sample_end)) |>
+  arrange(date)
+
+stopifnot(identical(names(jgb), c("date", paste0("y", mats))), !anyNA(jgb$date), max(jgb$date) == sample_end)
+tokyo_days <- jgb$date
+
+next_tokyo <- function(d) tokyo_days[findInterval(as.numeric(d), as.numeric(tokyo_days)) + 1]
+```
+
+## TONA OIS par rates (Bloomberg, CMPT Tokyo close)
+
+```{r ois}
+ois <- read_csv(path("ois"), na = na_tokens, col_types = cols(.default = "c")) |>
+  rename(date = 1) |>
+  select(date, matches("JYSO[0-9]+")) |>
+  rename_with(~ paste0("ois", str_extract(.x, "(?<=JYSO)[0-9]+")), -date) |>
+  mutate(date = to_date(date), across(-date, as.numeric))
+ois <- ois[c("date", names(ois)[-1][order(parse_number(names(ois)[-1]))])]
+
+ois_raw_rows <- nrow(ois)
+ois <- ois |>
+  filter(date >= sample_start, date %in% tokyo_days, !if_all(-date, is.na)) |>
+  arrange(date)
+
+ois_coverage <- ois |>
+  pivot_longer(-date, names_to = "tenor") |>
+  filter(!is.na(value)) |>
+  summarise(first = min(date), last = max(date), obs = n(), .by = tenor)
+ois_coverage
+c(rows_dropped = ois_raw_rows - nrow(ois),
+  tokyo_days_without_ois = sum(!tokyo_days[tokyo_days >= min(ois$date)] %in% ois$date))
+
+ois_stale <- ois |>
+  mutate(across(-date, ~ .x == lag(.x)), year = year(date)) |>
+  summarise(across(-date, ~ mean(.x, na.rm = TRUE)), .by = year)
+knitr::kable(ois_stale, digits = 2, caption = "Share of Tokyo days with an unchanged quote")
+```
+
+## US 10-year Treasury (FRED DGS10)
+
+```{r ust10}
+ust10 <- read_csv(path("ust10"), na = na_tokens, show_col_types = FALSE) |>
+  transmute(date = to_date(observation_date), ust10 = DGS10) |>
+  filter(date >= sample_start - 31, !is.na(ust10))
+```
+
+## MOVE index (Bloomberg)
+
+```{r move}
+move_index <- read_csv(path("move"), na = na_tokens, show_col_types = FALSE) |>
+  transmute(date = to_date(Date), move = `MOVE Index`) |>
+  filter(date >= sample_start - 31, !is.na(move)) |>
+  arrange(date)
+
+stopifnot(!anyDuplicated(move_index$date), all(move_index$move > 0), wday(move_index$date) %in% 2:6)
+```
+
+## USD/JPY 17:00 JST (BoJ)
+
+```{r usdjpy}
+usdjpy <- read_lines(path("usdjpy")) |>
+  str_subset("^\\d{4}/\\d{2}/\\d{2},") |>
+  I() |>
+  read_csv(col_names = c("date", "usdjpy"), na = na_tokens, col_types = "cd") |>
+  mutate(date = to_date(date)) |>
+  filter(date >= sample_start, !is.na(usdjpy))
+
+c(usdjpy_days_not_in_jgb = sum(!usdjpy$date %in% tokyo_days),
+  jgb_days_not_in_usdjpy = sum(!tokyo_days %in% usdjpy$date & tokyo_days <= max(usdjpy$date)))
+```
+
+## FX interventions (MoF, Shift-JIS)
+
+```{r fx}
+fx_raw <- read_csv(path("fx"), col_names = FALSE, col_types = cols(.default = "c"),
+                   locale = locale(encoding = "CP932"))
+
+q_pattern <- "^(January|April|July|October)\\s*-\\s*\\w+\\s+(\\d{4})$"
+
+fx_rows <- fx_raw |>
+  transmute(year   = as.integer(str_extract(X4, "^\\d{4}$")),
+            month  = match(str_sub(X5, 1, 3), month.abb),
+            day    = as.integer(str_extract(X6, "^\\d{1,2}$")),
+            amount = as.numeric(str_remove_all(str_extract(X7, "^[0-9,]+$"), ",")),
+            pair   = str_squish(X9),
+            q_month = str_match(X4, q_pattern)[, 2],
+            q_year  = as.integer(str_match(X4, q_pattern)[, 3]))
+
+fx_all <- fx_rows |>
+  fill(year, month) |>
+  filter(!is.na(day), !is.na(amount)) |>
+  transmute(date = make_date(year, month, day), amount_100m_yen = amount, pair)
+
+fx_totals <- fx_rows |>
+  filter(!is.na(q_year)) |>
+  transmute(year = q_year, q = (match(q_month, month.name) - 1) %/% 3 + 1, total = replace_na(amount, 0))
+
+fx_reconcile <- fx_all |>
+  mutate(year = year(date), q = quarter(date)) |>
+  summarise(daily = sum(amount_100m_yen), .by = c(year, q)) |>
+  full_join(fx_totals, by = c("year", "q")) |>
+  mutate(across(c(daily, total), ~ replace_na(.x, 0)))
+stopifnot(nrow(fx_totals) > 100, all(abs(fx_reconcile$daily - fx_reconcile$total) <= 2))
+
+fx <- fx_all |>
+  filter(date >= sample_start) |>
+  mutate(tokyo_day = date %in% tokyo_days, next_tokyo_day = next_tokyo(date))
+fx
+```
+
+## FOMC surprises (USMPD, Bauer-Swanson)
+
+```{r fomc}
+usmpd <- map(c(me = "Monetary Events", st = "Statements"),
+             ~ read_excel(path("usmpd"), sheet = .x, na = na_tokens))
+bs    <- read_excel(path("bs"), sheet = "FOMC (update 2023)", na = na_tokens)
+
+fomc <- usmpd$me |>
+  transmute(us_date = to_date(Date), time_et = format(date_time, "%H:%M", tz = "UTC"),
+            unscheduled = Unscheduled, press_conf = PC,
+            me_ust2y = UST2Y, me_ust10y = UST10Y, me_ois2y = OIS2Y, me_usdjpy = USDJPY) |>
+  left_join(transmute(usmpd$st, us_date = to_date(Date), st_ust2y = UST2Y, st_ust10y = UST10Y),
+            by = "us_date") |>
+  left_join(transmute(bs, us_date = to_date(Date), bs_mps = MPS, bs_tnote02 = TNOTE02), by = "us_date") |>
+  filter(us_date >= sample_start) |>
+  mutate(tokyo_date = next_tokyo(us_date))
+
+bs_unmatched <- to_date(bs$Date)[to_date(bs$Date) >= sample_start & !to_date(bs$Date) %in% fomc$us_date]
+scheduled_per_year <- count(filter(fomc, unscheduled == 0), year = year(us_date))
+fomc_agreement <- with(filter(fomc, unscheduled == 0, !is.na(bs_tnote02)),
+                       c(n = length(st_ust2y), cor_st_ust2y_bs_tnote02 = cor(st_ust2y, bs_tnote02)))
+
+bs_unmatched
+scheduled_per_year
+fomc_agreement
+filter(fomc, unscheduled == 1) |> select(us_date, time_et, tokyo_date, me_ust2y)
+stopifnot(all(scheduled_per_year$n[scheduled_per_year$year < year(max(fomc$us_date))] %in% 7:8),
+          fomc_agreement["cor_st_ust2y_bs_tnote02"] > 0.95,
+          !anyDuplicated(fomc$tokyo_date[!is.na(fomc$tokyo_date)]))
+```
+
+## US CPI and payrolls surprises (Bloomberg)
+
+```{r us-data}
+read_eco <- function(k, value, header) {
+  raw <- read_csv(path(k), na = na_tokens, show_col_types = FALSE)
+  stopifnot(str_detect(names(raw)[3], header))
+  raw |>
+    select(published = 2, actual = 3, median = 4, ref = 5) |>
+    filter(!is.na(published)) |>
+    transmute(us_date = ymd(published), ref_month = floor_date(to_date(ref), "month"),
+              "{value}_actual" := actual, "{value}_median" := median,
+              "{value}_surprise" := round(actual - median, 2)) |>
+    filter(us_date >= sample_start)
+}
+
+cpi <- read_eco("cpi", "cpi", "^Actual CPI$") |>
+  full_join(select(read_eco("cpi_core", "cpi_core", "Core"), -ref_month), by = "us_date") |>
+  mutate(tokyo_date = next_tokyo(us_date))
+
+nfp <- read_eco("nfp", "nfp", "NFP") |>
+  arrange(us_date, ref_month) |>
+  summarise(ref_month = max(ref_month), months = n(), nfp_actual = last(nfp_actual),
+            nfp_median = last(nfp_median), nfp_surprise = sum(nfp_surprise), .by = us_date) |>
+  mutate(tokyo_date = next_tokyo(us_date))
+
+missing_cpi_months <- as.Date(setdiff(seq(min(cpi$ref_month), max(cpi$ref_month), by = "month"), cpi$ref_month))
+missing_cpi_months
+filter(nfp, months > 1)
+count(cpi, cpi_surprise, name = "headline")
+count(cpi, cpi_core_surprise, name = "core")
+c(cor_headline_core = cor(cpi$cpi_surprise, cpi$cpi_core_surprise),
+  cpi_nfp_same_tokyo_day = sum(cpi$tokyo_date %in% nfp$tokyo_date, na.rm = TRUE))
+
+stopifnot(!anyNA(select(cpi, -tokyo_date)), !anyDuplicated(cpi$ref_month), !anyDuplicated(na.omit(cpi$tokyo_date)),
+          between(as.numeric(cpi$us_date - cpi$ref_month), 35, 60),
+          !anyNA(nfp$nfp_surprise), !anyDuplicated(na.omit(nfp$tokyo_date)))
+```
+
+## 10-year JGB auctions (MoF)
+
+```{r auctions}
+stopifnot(str_detect(read_excel(path("auctions"), sheet = 5, range = "B1", col_names = FALSE)[[1]], "10-year"))
+
+auctions <- read_excel(path("auctions"), sheet = 5, skip = 5, col_names = FALSE) |>
+  select(issue = 1, date = 2, coupon = 5, offer = 6, bids = 7, accepted = 8, avg_yield = 10, high_yield = 12) |>
+  filter(!is.na(suppressWarnings(as.numeric(issue)))) |>
+  mutate(date = to_date(date), across(-date, as.numeric), bid_to_cover = bids / accepted) |>
+  filter(date >= sample_start)
+
+auction_vs_jgb <- auctions |>
+  inner_join(select(jgb, date, y10), by = "date") |>
+  summarise(n = n(), mean_abs_diff_bp = mean(abs(avg_yield - y10)) * 100, cor = cor(avg_yield, y10))
+auction_vs_jgb
+```
+
+## BoJ meetings, YCC events, off-meeting operations
+
+```{r boj}
+mpm <- read_csv(path("mpm"), col_types = cols(.default = "c")) |>
+  transmute(date = to_date(meeting_end_statement_date), mpm_id, change_class,
+            meeting_end_jst = meeting_end_time_jst_proxy_for_release,
+            unscheduled = unscheduled_or_irregular == "Y")
+
+ycc <- read_csv(path("events"), col_types = cols(.default = "c")) |>
+  transmute(date = to_date(event_date), source_doc, release_jst = announce_time_jst,
+            effective_date = to_date(effective_date), change_type, direction)
+
+ops <- read_csv(path("ops"), col_types = cols(.default = "c")) |>
+  transmute(date = to_date(date), announce_jst = announcement_time_jst, event) |>
+  mutate(after_close = replace_na(as.integer(str_extract(announce_jst, "^\\d{1,2}(?=:)")) >= 15, FALSE),
+         tokyo_date = if_else(after_close, next_tokyo(date), date))
+
+ycc_class <- mpm$date[mpm$change_class == "ycc_band_or_ops" |
+                      mpm$date %in% as.Date(c("2016-09-21", "2024-03-19"))]
+stopifnot(setequal(ycc$date, ycc_class), ycc$date %in% mpm$date,
+          ycc$release_jst < "15:00", mpm$date[mpm$date <= max(tokyo_days)] %in% tokyo_days)
+
+mpm <- mutate(mpm, ycc_event = date %in% ycc$date)
+ycc
+filter(ops, after_close)
+```
+
+## Bond Market Survey DI
+
+```{r bms}
+bms <- read_csv(path("bms"), show_col_types = FALSE) |>
+  transmute(month = ym(survey_month), di = DI_functioning_current_all_respondents) |>
+  filter(!is.na(di))
+bms
+```
+
+## Daily panel on the Tokyo calendar
+
+```{r panel}
+us_close_before <- function(d, x = ust10) x[[2]][na_if(findInterval(as.numeric(d) - 1, as.numeric(x$date)), 0)]
+fx_days <- unique(c(fx$date[fx$tokyo_day], fx$next_tokyo_day))
+
+panel <- tibble(date = tokyo_days) |>
+  left_join(usdjpy |> rename(usdjpy_1700 = usdjpy), by = "date") |>
+  mutate(ust10 = us_close_before(date), d_ust10 = ust10 - lag(ust10),
+         move  = us_close_before(date, move_index)) |>
+  left_join(fomc |> select(date = tokyo_date, fomc_me_ust2y = me_ust2y), by = "date") |>
+  left_join(cpi |> select(date = tokyo_date, cpi_surprise, cpi_core_surprise), by = "date") |>
+  left_join(nfp |> select(date = tokyo_date, nfp_surprise), by = "date") |>
+  mutate(boj_mpm   = date %in% mpm$date,
+         boj_ycc   = date %in% ycc$date,
+         boj_op    = date %in% ops$tokyo_date,
+         fomc      = !is.na(fomc_me_ust2y),
+         fomc_me_ust2y = replace_na(fomc_me_ust2y, 0),
+         cpi       = !is.na(cpi_surprise),
+         nfp       = !is.na(nfp_surprise),
+         across(c(cpi_surprise, cpi_core_surprise, nfp_surprise), ~ replace_na(.x, 0)),
+         fx_int    = date %in% fx_days,
+         auction10 = date %in% auctions$date)
+
+panel |> summarise(across(where(is.logical), sum))
+```
+
+## OIS close timing
+
+```{r ois-timing}
+us_close_on <- function(d) ust10$ust10[na_if(findInterval(as.numeric(d), as.numeric(ust10$date)), 0)]
+
+ois_timing <- ois |>
+  filter(date >= as.Date("2016-09-21")) |>
+  transmute(d_ois10           = ois10 - lag(ois10),
+            prior_us_close    = us_close_before(date) - lag(us_close_before(date)),
+            same_date_us_close = us_close_on(date) - lag(us_close_on(date))) |>
+  na.omit() |>
+  summarise(across(-d_ois10, ~ cor(d_ois10, .x)))
+ois_timing
+stopifnot(ois_timing$prior_us_close > ois_timing$same_date_us_close)
+```
+
+## Checks
+
+```{r checks}
+checks <- bind_rows(
+  jgb       = check(jgb),
+  ois       = check(ois),
+  ust10     = check(ust10) |> mutate(off_tokyo = NA),
+  move      = check(move_index) |> mutate(off_tokyo = NA),
+  usdjpy    = check(usdjpy),
+  fx        = check(fx) |> mutate(na_cells = NA),
+  fomc      = check(fomc, "us_date") |> mutate(off_tokyo = NA, na_cells = NA),
+  cpi       = check(cpi, "us_date") |> mutate(off_tokyo = NA),
+  nfp       = check(nfp, "us_date") |> mutate(off_tokyo = NA),
+  auctions  = check(auctions),
+  mpm       = check(filter(mpm, date <= max(tokyo_days))) |> mutate(na_cells = NA),
+  ycc       = check(ycc),
+  ops       = check(ops, "tokyo_date") |> mutate(na_cells = NA),
+  panel     = check(panel) |> mutate(na_cells = NA),
+  .id = "file")
+knitr::kable(checks)
+
+stopifnot(checks$dup_dates[!checks$file %in% c("fx", "ops")] == 0,
+          !checks$unsorted[checks$file %in% c("jgb", "ois", "ust10", "move", "usdjpy", "panel")],
+          checks$off_tokyo[checks$file %in% c("ois", "auctions", "ycc", "ops")] == 0)
+
+jgb |>
+  summarise(across(-date, ~ sum(is.na(.x)))) |>
+  pivot_longer(everything(), names_to = "maturity", values_to = "na") |>
+  filter(na > 0)
+```
+
+## Plots
+
+```{r plot-jgb}
+ycc_lines <- geom_vline(xintercept = ycc$date, linetype = "dotted", colour = "grey50")
+
+jgb |>
+  select(date, y2, y5, y10, y20, y30) |>
+  pivot_longer(-date, names_to = "maturity", values_to = "yield") |>
+  ggplot(aes(date, yield, colour = maturity)) + geom_line(linewidth = 0.3) + ycc_lines +
+  labs(x = NULL, y = "Yield (%)", title = "JGB yields (MoF), YCC events dotted") + theme_minimal()
+```
+
+```{r plot-ois}
+ois |>
+  select(date, ois1, ois10) |>
+  left_join(select(jgb, date, jgb10 = y10), by = "date") |>
+  pivot_longer(-date) |>
+  ggplot(aes(date, value, colour = name)) + geom_line(linewidth = 0.3) + ycc_lines +
+  labs(x = NULL, y = "%", title = "TONA OIS par rates and JGB 10Y") + theme_minimal()
+```
+
+```{r plot-controls}
+panel |>
+  select(date, usdjpy_1700, ust10, move) |>
+  pivot_longer(-date) |>
+  ggplot(aes(date, value)) + geom_line(linewidth = 0.3) + facet_wrap(~ name, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = NULL, title = "Controls on the Tokyo calendar") + theme_minimal()
+```
+
+```{r plot-events, fig.height = 3}
+panel |>
+  select(date, boj_mpm, boj_ycc, boj_op, fomc, cpi, nfp, fx_int, auction10) |>
+  pivot_longer(-date, names_to = "event") |>
+  filter(value) |>
+  ggplot(aes(date, event)) + geom_point(shape = "|", size = 3) +
+  labs(x = NULL, y = NULL, title = "Event days (Tokyo dates)") + theme_minimal()
+```
+
+```{r plot-fomc, fig.height = 3}
+ggplot(fomc, aes(us_date, me_ust2y * 100, fill = factor(unscheduled))) + geom_col(width = 20) +
+  labs(x = NULL, y = "bp", fill = "Unscheduled",
+       title = "FOMC surprise: 2Y Treasury, monetary-event window (USMPD)") +
+  theme_minimal()
+```
+
+```{r plot-us-data, fig.height = 4}
+bind_rows(cpi |> transmute(us_date, series = "CPI headline (pp)", surprise = cpi_surprise),
+          cpi |> transmute(us_date, series = "CPI core (pp)", surprise = cpi_core_surprise),
+          nfp |> filter(abs(nfp_surprise) < 1000) |> transmute(us_date, series = "Payrolls (thousands, |s| < 1000)", surprise = nfp_surprise)) |>
+  ggplot(aes(us_date, surprise)) + geom_col(width = 20) + facet_wrap(~ series, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = NULL, title = "US data surprises: actual minus Bloomberg survey median") + theme_minimal()
+```
+
+## Write cleaned files
+
+```{r write}
+list(jgb_yields = jgb, tona_ois = ois, ust10 = ust10, move = move_index, usdjpy = usdjpy, fx_interventions = fx,
+     fomc = fomc, cpi_releases = cpi, nfp_releases = nfp, jgb10_auctions = auctions, boj_mpm = mpm,
+     boj_ycc_events = ycc, boj_ops = ops, bms_di = bms, daily_panel = panel) |>
+  iwalk(save_clean)
+list.files(clean)
+```

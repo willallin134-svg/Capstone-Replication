@@ -1,0 +1,453 @@
+---
+title: "04 Local projections"
+author: "William Allin"
+output:
+  pdf_document:
+    highlight: tango
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+params:
+  root: "."   # project folder (contains Raw Data)
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, fig.width = 7, fig.height = 4.5)
+library(tidyverse)
+library(sandwich)
+library(lmtest)
+library(patchwork)
+```
+
+## Paths and parameters
+
+```{r params}
+clean <- file.path(params$root, "Cleaned Data")
+out   <- file.path(params$root, "Outputs")
+dir.create(out, showWarnings = FALSE)
+
+ycc_start    <- as.Date("2016-09-21")
+strain_start <- as.Date("2022-01-01")
+ycc_end      <- as.Date("2024-03-19")
+post_end     <- as.Date("2026-09-30")
+nfp_covid    <- as.Date(c("2020-04-01", "2020-07-31"))
+H            <- 10
+pre_h        <- 3
+z90          <- qnorm(0.95)
+n_draws      <- 5000
+window_filter <- "none"
+outcomes     <- c(gap = "NS gap", f1y10 = "1y10y OIS forward")
+outcomes_nr  <- c(fit10 = "Fitted 10Y (N)", y10 = "Actual 10Y (R)")
+regimes      <- c(pre = "Before 2022", strain = "2022 to exit", post = "After exit")
+regime_cols  <- c("Before 2022" = "#2a78d6", "2022 to exit" = "#eb6834", "After exit" = "#4a9a5b")
+
+theme_set(theme_minimal(base_size = 10))
+save_fig <- function(p, name, w = 6.5, h = 4) {
+  ggsave(file.path(out, paste0(name, ".pdf")), p, width = w, height = h)
+  p
+}
+save_tex <- function(df, name, ...) {
+  writeLines(knitr::kable(df, format = "latex", booktabs = TRUE, ...), file.path(out, paste0(name, ".tex")))
+  knitr::kable(df, ...)
+}
+```
+
+## Data
+
+```{r data}
+panel <- read_csv(file.path(clean, "daily_panel.csv"), show_col_types = FALSE)
+gaps  <- read_csv(file.path(clean, "gap_series.csv"), show_col_types = FALSE)
+fwd   <- read_csv(file.path(clean, "ois_forwards.csv"), show_col_types = FALSE)
+fomc  <- read_csv(file.path(clean, "fomc.csv"), show_col_types = FALSE)
+cpi   <- read_csv(file.path(clean, "cpi_releases.csv"), show_col_types = FALSE)
+nfp   <- read_csv(file.path(clean, "nfp_releases.csv"), show_col_types = FALSE)
+ycc   <- read_csv(file.path(clean, "boj_ycc_events.csv"), show_col_types = FALSE)
+mpm   <- read_csv(file.path(clean, "boj_mpm.csv"), show_col_types = FALSE)
+ops   <- read_csv(file.path(clean, "boj_ops.csv"), show_col_types = FALSE)
+bms   <- read_csv(file.path(clean, "bms_di.csv"), show_col_types = FALSE)
+
+d <- panel |>
+  left_join(transmute(gaps, date, gap = gap_star * 100, fit10 = fit10_star * 100, y10 = y10 * 100), by = "date") |>
+  left_join(transmute(fwd, date, f1y10 = f1y10 * 100), by = "date") |>
+  arrange(date) |>
+  mutate(across(where(is.logical), as.numeric),
+         dgap        = gap - lag(gap),
+         df10        = f1y10 - lag(f1y10),
+         across(c(dgap, df10), list(l1 = ~ lag(.x, 1), l2 = ~ lag(.x, 2), l3 = ~ lag(.x, 3))),
+         gap_l1      = lag(gap),
+         dust10      = d_ust10 * 100,
+         dust10_l1   = lag(dust10),
+         fxret_l1    = lag(100 * log(usdjpy_1700 / lag(usdjpy_1700))),
+         log_move_l1 = lag(log(move)),
+         strain      = as.numeric(date >= strain_start),
+         regime      = case_when(date < strain_start ~ "pre", date <= ycc_end ~ "strain", TRUE ~ "post"),
+         fomc_shock  = fomc_me_ust2y * 100 / 10,
+         cpi_shock   = cpi_surprise / 0.1,
+         core_shock  = cpi_core_surprise / 0.1,
+         nfp_shock   = nfp_surprise / 100)
+
+base_controls <- c("dgap_l1", "dgap_l2", "dgap_l3", "df10_l1", "df10_l2", "df10_l3", "gap_l1",
+                   "fxret_l1", "log_move_l1", "dust10_l1", "boj_mpm", "auction10")
+
+jp_idx <- match(sort(unique(c(ycc$date, ops$tokyo_date, d$date[d$fx_int == 1]))), d$date)
+d <- mutate(d, clean_h = map_int(seq_len(n()), \(i) {
+  k <- jp_idx[jp_idx >= i & jp_idx <= i + H] - i
+  if (length(k)) as.integer(min(k)) else H + 1L
+}))
+```
+
+## Event sets
+
+```{r events}
+fomc_days <- na.omit(fomc$tokyo_date[fomc$unscheduled == 0])
+cpi_days  <- na.omit(cpi$tokyo_date)
+nfp_days  <- na.omit(nfp$tokyo_date[!between(nfp$us_date, nfp_covid[1], nfp_covid[2])])
+nfp_covid_days <- na.omit(nfp$tokyo_date[between(nfp$us_date, nfp_covid[1], nfp_covid[2])])
+d <- mutate(d, nfp_shock = if_else(date %in% nfp_covid_days, 0, nfp_shock))
+
+in_window <- c("fomc_shock", "cpi_shock", "nfp_shock")
+
+signs       <- c(relax = 1, exit = 1, defend = -1)
+boj_pooled  <- filter(ycc, direction %in% names(signs)) |> mutate(sign = signs[direction])
+table(event = boj_pooled$date >= strain_start)
+```
+
+## Local projection function
+
+```{r lp-fn}
+lp <- function(outcome, shock, events, controls, by_regime, filter_type = window_filter) {
+  end <- if (by_regime) post_end else ycc_end
+  map_dfr(0:H, function(h) {
+    y <- lead(d[[outcome]], h) - lag(d[[outcome]])
+    contaminated <- switch(filter_type, none = FALSE, horizon = d$clean_h <= h, fixed = d$clean_h <= H)
+    y[which(lead(d$date, h) > end | (d$date <= ycc_end & lead(d$date, h) > ycc_end) | contaminated)] <- NA
+    win <- paste0(in_window, "_win")
+    df <- d |>
+      mutate(across(all_of(in_window), ~ lead(cumsum(.x), h) - cumsum(.x), .names = "{.col}_win"),
+             y = y, x = .data[[shock]]) |>
+      filter(date %in% events, between(date, ycc_start, end)) |>
+      mutate(r_pre = as.numeric(regime == "pre"), r_strain = as.numeric(regime == "strain"),
+             r_post = as.numeric(regime == "post"),
+             x_pre = x * r_pre, x_strain = x * r_strain, x_post = x * r_post) |>
+      select(y, x, starts_with("r_"), starts_with("x_"), all_of(c(controls, win))) |>
+      na.omit()
+    usable <- function(v) var(v) > 0 && (!all(v %in% 0:1) || min(sum(v == 1), sum(v == 0)) >= 5)
+    keep <- c(controls, win)[sapply(df[c(controls, win)], usable)]
+    rhs  <- if (by_regime) c("0", "r_pre", "r_strain", "r_post", "x_pre", "x_strain", "x_post", keep) else c("x", keep)
+    fit  <- lm(reformulate(rhs, "y"), data = df)
+    b    <- coef(fit); V <- vcovHC(fit, type = "HC1")
+    if (!by_regime) return(tibble(h, state = "YCC", beta = b["x"], se = sqrt(V["x", "x"]), n = nobs(fit)))
+    k <- c("x_pre", "x_strain", "x_post")
+    L <- rbind(diag(3), c(-1, 1, 0), c(0, -1, 1))
+    tibble(h, state = c(regimes, "2022 to exit minus before", "After exit minus 2022 to exit"),
+           beta = drop(L %*% b[k]), se = sqrt(diag(L %*% V[k, k] %*% t(L))),
+           n = c(colSums(df[c("r_pre", "r_strain", "r_post")]), NA, NA))
+  })
+}
+
+run_family <- function(shock, events, controls, outs = outcomes, filter_type = window_filter) {
+  expand_grid(outcome = names(outs), by_regime = c(FALSE, TRUE)) |>
+    mutate(res = pmap(list(outcome, by_regime), \(o, r) lp(o, shock, events, controls, r, filter_type))) |>
+    unnest(res) |>
+    mutate(lo = beta - z90 * se, hi = beta + z90 * se, outcome = factor(outs[outcome], outs))
+}
+
+plot_lp <- function(res, shock_label) {
+  ylab <- paste("bp per", shock_label)
+  main <- ggplot(filter(res, state == "YCC"), aes(h, beta)) +
+    geom_hline(yintercept = 0, colour = "grey60") +
+    geom_ribbon(aes(ymin = lo, ymax = hi), fill = "grey70", alpha = 0.5) +
+    geom_line() + geom_point(size = 0.8) +
+    facet_wrap(~ outcome, scales = "free_y") +
+    scale_x_continuous(breaks = seq(0, H, 2)) +
+    labs(x = "Tokyo trading days after shock", y = ylab)
+  reg <- ggplot(filter(res, state %in% regimes) |> mutate(state = factor(state, regimes)),
+                aes(h, beta, colour = state, fill = state)) +
+    geom_hline(yintercept = 0, colour = "grey60") +
+    geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.12, colour = NA) +
+    geom_line() + geom_point(size = 0.8) +
+    facet_wrap(~ outcome, scales = "free_y") +
+    scale_colour_manual(values = regime_cols) + scale_fill_manual(values = regime_cols) +
+    scale_x_continuous(breaks = seq(0, H, 2)) +
+    labs(x = "Tokyo trading days after shock", y = ylab, colour = NULL, fill = NULL) +
+    theme(legend.position = "bottom")
+  list(main = main, regimes = reg)
+}
+
+save_family <- function(res, name, shock_label) {
+  f <- plot_lp(res, shock_label)
+  save_fig(f$main, name)
+  save_fig(f$regimes, paste0(name, "_regimes"))
+  f
+}
+
+show_key <- function(res) filter(res, h %in% c(0, 5, 10)) |> select(outcome, state, h, beta, se, n)
+```
+
+## FOMC surprises
+
+```{r fomc}
+lp_fomc <- run_family("fomc_shock", fomc_days, c(base_controls, "cpi", "nfp"))
+show_key(lp_fomc)
+save_family(lp_fomc, "lp_fomc", "10bp FOMC 2Y surprise")
+```
+
+## CPI surprises (headline, main)
+
+```{r cpi}
+lp_cpi <- run_family("cpi_shock", cpi_days, c(base_controls, "fomc_shock", "nfp"))
+show_key(lp_cpi)
+save_family(lp_cpi, "lp_cpi", "0.1pp headline CPI surprise")
+```
+
+## CPI surprises (core, robustness)
+
+```{r cpi-core}
+lp_core <- run_family("core_shock", cpi_days, c(base_controls, "fomc_shock", "nfp"))
+show_key(lp_core)
+save_family(lp_core, "lp_cpi_core", "0.1pp core CPI surprise")
+```
+
+## Payrolls surprises
+
+```{r nfp}
+lp_nfp <- run_family("nfp_shock", nfp_days, c(base_controls, "fomc_shock", "cpi"))
+show_key(lp_nfp)
+save_family(lp_nfp, "lp_nfp", "100k payrolls surprise")
+```
+
+## Windows containing BoJ actions or FX interventions
+
+```{r window-filter}
+filter_runs <- expand_grid(version = c("none", "horizon", "fixed"), name = c("FOMC", "CPI headline")) |>
+  mutate(shock = if_else(name == "FOMC", "fomc_shock", "cpi_shock"),
+         res = map2(version, shock, \(v, k) run_family(
+           k, if (k == "fomc_shock") fomc_days else cpi_days,
+           c(base_controls, if (k == "fomc_shock") "cpi" else "fomc_shock", "nfp"), filter_type = v)))
+filter_tab <- filter_runs |>
+  select(version, name, res) |>
+  unnest(res) |>
+  filter(state %in% c(regimes, "2022 to exit minus before"), h %in% c(0, 5, 10)) |>
+  transmute(Shock = name, Filter = recode(version, none = "None", horizon = "From the contaminated day",
+                                          fixed = "Whole event"),
+            Outcome = outcome, State = state, h, cell = sprintf("%.2f (%.2f) [%d]", beta, se, replace_na(n, 0L))) |>
+  pivot_wider(names_from = h, values_from = cell, names_prefix = "h = ")
+save_tex(filter_tab, "lp_window_filter")
+```
+
+## Leave-one-out: 2022 to exit
+
+```{r loo}
+loo_family <- function(name, shock, events, controls) {
+  strain_events <- events[between(events, strain_start, ycc_end)]
+  map_dfr(strain_events, function(e) {
+    lp("gap", shock, events[events != e], controls, TRUE) |>
+      filter(state == regimes["strain"], h %in% c(0, 5, 10)) |>
+      transmute(Shock = name, dropped = e, h, beta, se)
+  })
+}
+loo <- bind_rows(loo_family("FOMC", "fomc_shock", fomc_days, c(base_controls, "cpi", "nfp")),
+                 loo_family("CPI headline", "cpi_shock", cpi_days, c(base_controls, "fomc_shock", "nfp")))
+loo_tab <- loo |>
+  group_by(Shock, h) |>
+  summarise(`Min estimate` = min(beta), `Max estimate` = max(beta),
+            `Most influential event` = format(dropped[which.max(abs(beta - median(beta)))], "%d %b %Y"),
+            `Estimate without it` = sprintf("%.2f (%.2f)", beta[which.max(abs(beta - median(beta)))],
+                                            se[which.max(abs(beta - median(beta)))]),
+            `Share with t > 1.65` = mean(beta / se > 1.65), .groups = "drop")
+save_tex(loo_tab, "lp_loo", digits = 2)
+loo_tab
+```
+
+## Gap decomposition: fitted (N) and actual (R) 10Y
+
+```{r nr}
+lp_fomc_nr <- run_family("fomc_shock", fomc_days, c(base_controls, "cpi", "nfp"), outcomes_nr)
+lp_cpi_nr  <- run_family("cpi_shock", cpi_days, c(base_controls, "fomc_shock", "nfp"), outcomes_nr)
+show_key(lp_fomc_nr)
+show_key(lp_cpi_nr)
+save_family(lp_fomc_nr, "lp_fomc_nr", "10bp FOMC 2Y surprise")
+save_family(lp_cpi_nr, "lp_cpi_nr", "0.1pp headline CPI surprise")
+```
+
+## BoJ YCC events: signed pooled response and placebos
+
+```{r boj}
+paths <- function(outcome, dates) {
+  i  <- match(dates, d$date)
+  hs <- -pre_h:H
+  sapply(hs, function(h) d[[outcome]][i + h] - d[[outcome]][i - 1]) |>
+    matrix(nrow = length(dates), dimnames = list(as.character(dates), hs))
+}
+
+ev_strain <- boj_pooled$date >= strain_start
+draw_rows <- function(plc_strain) {
+  idx <- integer(length(ev_strain))
+  for (r in c(FALSE, TRUE)) {
+    k <- which(ev_strain == r)
+    pool <- which(plc_strain == r)
+    idx[k] <- pool[sample.int(length(pool), length(k))]
+  }
+  idx
+}
+
+placebo_test <- function(o, plc_dates) {
+  act <- paths(o, boj_pooled$date)
+  plc <- paths(o, plc_dates)
+  ok  <- complete.cases(plc)
+  plc <- plc[ok, , drop = FALSE]
+  plc_strain <- plc_dates[ok] >= strain_start
+  stopifnot(sum(plc_strain) >= sum(ev_strain), sum(!plc_strain) >= sum(!ev_strain))
+  draws <- replicate(n_draws, colMeans(boj_pooled$sign * plc[draw_rows(plc_strain), , drop = FALSE]))
+  est <- unname(colMeans(boj_pooled$sign * act))
+  tibble(outcome = factor(outcomes[o], outcomes), h = -pre_h:H, est,
+         lo = apply(draws, 1, quantile, 0.05), hi = apply(draws, 1, quantile, 0.95),
+         p  = rowMeans(abs(draws) >= abs(est)), n_placebo = nrow(plc), draws = map(seq_len(nrow(draws)), \(i) as.numeric(draws[i, ])))
+}
+
+ycc_days  <- d$date[between(d$date, ycc_start, ycc_end)]
+event_idx <- match(c(ycc$date, ops$tokyo_date), d$date)
+is_near <- function(dates) sapply(match(dates, d$date), \(i) any(event_idx >= i - pre_h - 1 & event_idx <= i + H))
+placebo_days <- ycc_days[!is_near(ycc_days)]
+table(placebo_day = placebo_days >= strain_start)
+
+set.seed(2016)
+boj_res     <- map_dfr(names(outcomes), placebo_test, plc_dates = placebo_days)
+filter(boj_res, h %in% c(-1, 0, 1, 5, 10)) |> select(-draws)
+
+plot_boj <- function(res, placebo_label) {
+  res <- filter(res, h %in% c(0, 1, 5, 10)) |>
+    mutate(horizon = factor(paste0("h = ", h), paste0("h = ", c(0, 1, 5, 10))))
+  ggplot(unnest_longer(res, draws), aes(x = draws)) +
+    geom_histogram(bins = 40, fill = "grey70", colour = "white", linewidth = 0.1) +
+    geom_vline(data = res, aes(xintercept = est), colour = "#eb6834", linewidth = 0.8) +
+    geom_text(data = res, aes(x = Inf, y = Inf, label = sprintf("p = %.2f", p)),
+              hjust = 1.1, vjust = 1.5, size = 3) +
+    facet_wrap(~ outcome + horizon, nrow = 2, scales = "free", labeller = label_wrap_gen(multi_line = FALSE)) +
+    labs(x = "Signed cumulative change from day -1 (bp)", y = paste("Placebo draws:", placebo_label)) +
+    theme(strip.text = element_text(size = 8))
+}
+save_fig(plot_boj(boj_res, "random days"), "lp_boj_placebo", h = 4.5)
+
+boj_contrib <- map_dfr(names(outcomes), function(o) {
+  sp <- boj_pooled$sign * paths(o, boj_pooled$date)[, c("0", "1", "5"), drop = FALSE]
+  n  <- nrow(sp)
+  tibble(Outcome = outcomes[o], Event = format(boj_pooled$date, "%d %b %Y"), Direction = boj_pooled$direction,
+         `Signed, h = 0` = sp[, "0"], `Signed, h = 1` = sp[, "1"], `Signed, h = 5` = sp[, "5"],
+         `Mean without, h = 0` = (sum(sp[, "0"]) - sp[, "0"]) / (n - 1),
+         `Mean without, h = 1` = (sum(sp[, "1"]) - sp[, "1"]) / (n - 1))
+})
+save_tex(boj_contrib, "boj_contributions", digits = 2)
+```
+
+## BoJ YCC events: individual paths
+
+```{r boj-paths}
+nearest_fomc <- sapply(ycc$date, function(e) {
+  off <- match(fomc$tokyo_date, d$date) - match(e, d$date)
+  off <- off[!is.na(off) & abs(off) <= H]
+  if (length(off)) paste0("FOMC ", sprintf("%+d", off[which.min(abs(off))])) else "no FOMC within window"
+})
+
+ev_paths <- map_dfr(names(outcomes), function(o)
+  as_tibble(paths(o, ycc$date), rownames = "date") |>
+    pivot_longer(-date, names_to = "h", values_to = "change", names_transform = as.integer) |>
+    mutate(outcome = factor(outcomes[o], outcomes)))
+
+p <- ev_paths |>
+  left_join(transmute(ycc, date = as.character(date),
+                      event = paste0(date, " (", direction, "; ", nearest_fomc, ")")), by = "date") |>
+  ggplot(aes(h, change, colour = outcome)) +
+  geom_hline(yintercept = 0, colour = "grey60") + geom_vline(xintercept = -0.5, linetype = "dotted") +
+  geom_line() + geom_point(size = 0.6) +
+  facet_wrap(~ event, ncol = 2, scales = "free_y") +
+  scale_colour_manual(values = c("black", "#eb6834")) +
+  labs(x = "Tokyo trading days relative to BoJ decision", y = "Cumulative change from day -1 (bp)",
+       colour = NULL) +
+  theme(legend.position = "bottom", strip.text = element_text(size = 7))
+save_fig(p, "lp_boj_events", h = 8)
+```
+
+## Descriptive exhibits
+
+```{r descriptive}
+regime_lab <- function(r) factor(regimes[r], regimes)
+
+desc <- d |>
+  filter(between(date, ycc_start, post_end)) |>
+  mutate(regime = regime_lab(regime), f1y10_pct = f1y10 / 100) |>
+  summarise(days = n(), gap_mean = mean(gap, na.rm = TRUE), gap_sd = sd(gap, na.rm = TRUE),
+            dgap_sd = sd(dgap, na.rm = TRUE), f1y10_mean = mean(f1y10_pct, na.rm = TRUE),
+            df10_sd = sd(df10, na.rm = TRUE), .by = regime)
+save_tex(desc, "desc_stats", digits = 2,
+         col.names = c("Regime", "Days", "Gap mean (bp)", "Gap s.d. (bp)", "Daily gap change s.d. (bp)",
+                       "1y10y mean (%)", "Daily 1y10y change s.d. (bp)"))
+
+event_tab <- ycc |>
+  transmute(Date = format(date, "%d %b %Y"), Change = change_type, Direction = direction,
+            `Released (JST)` = str_sub(release_jst, 1, 5), `In pooled test` = if_else(direction %in% names(signs), "yes", "no"))
+save_tex(event_tab, "event_table")
+
+p <- d |>
+  filter(between(date, ycc_start, post_end)) |>
+  transmute(date, `NS gap (bp)` = gap, `1y10y OIS forward (%)` = f1y10 / 100) |>
+  pivot_longer(-date) |>
+  mutate(name = factor(name, c("NS gap (bp)", "1y10y OIS forward (%)"))) |>
+  ggplot(aes(date, value)) +
+  annotate("rect", xmin = strain_start, xmax = ycc_end, ymin = -Inf, ymax = Inf, fill = "grey85", alpha = 0.6) +
+  geom_vline(xintercept = ycc$date, linetype = "dotted", colour = "#eb6834") +
+  geom_line(linewidth = 0.3) +
+  facet_wrap(~ name, ncol = 1, scales = "free_y") +
+  labs(x = NULL, y = NULL)
+save_fig(p, "series_full", h = 4.5)
+
+bms_win <- range(bms$month)
+
+top <- d |>
+  filter(between(date, bms_win[1], bms_win[2])) |>
+  ggplot(aes(date, gap)) +
+  geom_vline(xintercept = ycc$date, linetype = "dotted", colour = "#eb6834") +
+  geom_line(linewidth = 0.3) +
+  coord_cartesian(xlim = bms_win) +
+  labs(x = NULL, y = "NS gap (bp)")
+
+bottom <- ggplot(bms, aes(month, di)) +
+  geom_vline(xintercept = ycc$date, linetype = "dotted", colour = "#eb6834") +
+  geom_line(colour = "grey50") + geom_point(size = 1.5) +
+  coord_cartesian(xlim = bms_win) +
+  labs(x = NULL, y = "Functioning DI")
+
+save_fig(top / bottom, "bms_functioning", h = 5)
+```
+
+## Summary tables
+
+```{r table}
+fmt <- function(b, s) sprintf("%.2f (%.2f)", b, s)
+us_rows <- function(res_list, states) {
+  bind_rows(res_list, .id = "shock") |>
+    filter(state %in% states, h %in% c(0, 1, 5, 10)) |>
+    transmute(shock, state, outcome, h, cell = fmt(beta, se)) |>
+    pivot_wider(names_from = h, values_from = cell, names_prefix = "h = ")
+}
+main_list <- list(FOMC = lp_fomc, `CPI headline` = lp_cpi)
+robust_list <- list(`CPI core` = lp_core, Payrolls = lp_nfp)
+
+boj_rows <- boj_res |>
+  filter(h %in% c(0, 1, 5, 10)) |>
+  transmute(shock = "BoJ YCC, signed", state = "placebo p (random days)", outcome, h,
+            cell = sprintf("%.2f [%.2f]", est, p)) |>
+  pivot_wider(names_from = h, values_from = cell, names_prefix = "h = ")
+
+save_tex(bind_rows(us_rows(main_list, "YCC"), boj_rows), "lp_summary")
+
+event_counts <- bind_rows(FOMC = lp_fomc, `CPI headline` = lp_cpi, Payrolls = lp_nfp, .id = "Shock") |>
+  filter(h == 0, outcome == outcomes["gap"], state %in% regimes) |>
+  select(Shock, state, n) |>
+  pivot_wider(names_from = state, values_from = n)
+event_counts
+save_tex(event_counts, "event_counts")
+save_tex(us_rows(main_list, c(regimes, "2022 to exit minus before", "After exit minus 2022 to exit")), "lp_regimes")
+save_tex(us_rows(robust_list, c("YCC", regimes)), "lp_robustness")
+save_tex(us_rows(list(FOMC = lp_fomc_nr, `CPI headline` = lp_cpi_nr), c("YCC", regimes)), "lp_nr")
+```
