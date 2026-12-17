@@ -34,8 +34,6 @@ Each file finds the data through the `root` parameter in its header, which defau
 
 The checks table in `01` should show 2,624 rows for `jgb` (Tokyo business days from January 4, 2016 to September 30, 2026). `01` cuts the MoF yields at September 30, 2026, so a newer download of that file gives the same sample.
 
-The only random step is the placebo draws for the BoJ event test in `04`, which uses `set.seed(2016)`. That test is not reported in the paper.
-
 Knitting to PDF needs a LaTeX installation with the `fvextra` package (TinyTeX installs it on demand). Running the chunks in RStudio without knitting writes the same outputs.
 
 ## Software
